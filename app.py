@@ -22,7 +22,7 @@
 # O QUE MUDOU NESTA VERSÃO
 # ─────────────────────────────────────────────────────────
 #  • NOVO: a aba da Estação Meteorológica ganhou as colunas "Temp. Média da
-#    Hora (°C)" e "Temp. Mínima da Hora (°C)" (calculadas sobre as leituras
+#    Hora (°C)", "Temp. Mínima da Hora (°C)" e "Temp. Máxima da Hora (°C)" (calculadas sobre as leituras
 #    de minuto a minuto de cada hora). A aba antiga "Diagnóstico" da
 #    planilha é apagada automaticamente no próximo ciclo.
 #  • NOVO: a tabela e o Google Sheets da "Estação Meteorológica" agora
@@ -416,7 +416,7 @@ def _reduzir_para_horario(df):
     """
     Mantém 1 linha por hora (a última leitura de cada hora).
     A chuva da linha vira a SOMA da hora, para não perder precipitação, e
-    entram duas colunas novas: temperatura média e mínima da hora.
+    entram três colunas novas: temperatura média, mínima e máxima da hora.
     """
     norm = {c: _normalizar_texto(c) for c in df.columns}
     c_data = next((c for c, n in norm.items() if "data" in n), None)
@@ -454,6 +454,7 @@ def _reduzir_para_horario(df):
         pos = reduzido.columns.get_loc(c_temp) + 1
         reduzido.insert(pos, "Temp. Média da Hora (°C)", chave.loc[reduzido.index].map(grp.mean()).round(1))
         reduzido.insert(pos + 1, "Temp. Mínima da Hora (°C)", chave.loc[reduzido.index].map(grp.min()).round(1))
+        reduzido.insert(pos + 2, "Temp. Máxima da Hora (°C)", chave.loc[reduzido.index].map(grp.max()).round(1))
     return reduzido
 
 def coletar_estacao_meteorologica():
