@@ -21,6 +21,13 @@
 #
 # O QUE MUDOU NESTA VERSÃO
 # ─────────────────────────────────────────────────────────
+#  • NOVO: gráficos "Temperatura: média, mínima e máxima — Estação" (hoje hora a
+#    hora e últimos 30 dias), só com dados da Estação Meteorológica. Seção nova
+#    nos gráficos do site, do PDF e da aba "Gráficos" do Sheets.
+#  • NOVO (DADOS FICTÍCIOS): a aba da Estação Meteorológica ganhou colunas de
+#    energia: bateria (%, tensão, Wh armazenados) e painel fotovoltaico (Wh
+#    gerados na hora e no dia). Veja _energia_ficticia() para trocar pelos
+#    valores reais quando a estação passar a medir.
 #  • NOVO: a aba da Estação Meteorológica ganhou as colunas "Temp. Média da
 #    Hora (°C)", "Temp. Mínima da Hora (°C)" e "Temp. Máxima da Hora (°C)" (calculadas sobre as leituras
 #    de minuto a minuto de cada hora). A aba antiga "Diagnóstico" da
@@ -412,6 +419,62 @@ def _obter_cliente_gspread():
 
 _estacao_completa = pd.DataFrame()   # leituras minuto a minuto (só em memória)
 
+# ── Energia da estação (DADOS FICTÍCIOS por enquanto) ──────────────
+CAPACIDADE_BATERIA_WH = 840     # 12 V x 70 Ah (bateria estacionária)
+POTENCIA_PAINEL_W     = 20      # pico do painel fotovoltaico
+
+COLUNAS_ENERGIA = [
+    "Bateria Carga (%)",
+    "Bateria Tensão (V)",
+    "Bateria Energia Armazenada (Wh)",
+    "Painel Energia Gerada na Hora (Wh)",
+    "Painel Energia Gerada no Dia (Wh)",
+]
+
+def _energia_ficticia(dia, hora):
+    """
+    SIMULAÇÃO: curva solar em sino (6h-18h), com um fator de nebulosidade que
+    varia por dia. Devolve (carga_%, tensão_V, energia_Wh, gerada_hora_Wh,
+    gerada_dia_Wh). Quando a estação medir de verdade, troque esta função
+    pela leitura das colunas reais da planilha.
+    """
+    nublado = 0.7 + 0.3 * ((dia.toordinal() * 37) % 10) / 10    # 0,70 a 0,97
+
+    def gera(h):
+        return POTENCIA_PAINEL_W * nublado * math.sin(math.pi * (h - 6) / 12) if 6 <= h <= 18 else 0.0
+
+    pct = max(0.0, min(100.0, 70 + 25 * math.sin(math.pi * (hora - 9) / 12)))   # sobe de dia, cai de noite
+    return (
+        round(pct, 1),
+        round(11.6 + pct * 0.027, 2),
+        round(pct / 100 * CAPACIDADE_BATERIA_WH),
+        round(gera(hora), 1),
+        round(sum(gera(h) for h in range(0, hora + 1)), 1),
+    )
+
+def _parse_datas(serie):
+    """Datas dd/mm/aaaa ou aaaa-mm-dd (ISO não pode ser lido com dayfirst, senão troca dia e mês)."""
+    txt = serie.astype(str)
+    iso = txt.str.match(r"^\d{4}-\d{2}-\d{2}")
+    out = pd.Series(pd.NaT, index=serie.index, dtype="datetime64[ns]")
+    out[iso] = pd.to_datetime(txt[iso].str[:10], errors="coerce")
+    out[~iso] = pd.to_datetime(txt[~iso], dayfirst=True, errors="coerce")
+    return out
+
+def _adicionar_energia_ficticia(reduzido, c_data, c_hora):
+    """Acrescenta as colunas de energia (fictícias) à tabela horária da estação."""
+    datas = _parse_datas(reduzido[c_data])
+    horas = pd.to_numeric(reduzido[c_hora].astype(str).str.extract(r"(\d{1,2})")[0], errors="coerce")
+    linhas = []
+    for d, h in zip(datas, horas):
+        if pd.isna(d) or pd.isna(h):
+            linhas.append((None,) * len(COLUNAS_ENERGIA))
+        else:
+            linhas.append(_energia_ficticia(d.date(), int(h)))
+    for k, nome in enumerate(COLUNAS_ENERGIA):
+        reduzido[nome] = [l[k] for l in linhas]
+    reduzido["Energia — origem dos dados"] = "Fictício (simulação)"
+
 def _reduzir_para_horario(df):
     """
     Mantém 1 linha por hora (a última leitura de cada hora).
@@ -455,6 +518,7 @@ def _reduzir_para_horario(df):
         reduzido.insert(pos, "Temp. Média da Hora (°C)", chave.loc[reduzido.index].map(grp.mean()).round(1))
         reduzido.insert(pos + 1, "Temp. Mínima da Hora (°C)", chave.loc[reduzido.index].map(grp.min()).round(1))
         reduzido.insert(pos + 2, "Temp. Máxima da Hora (°C)", chave.loc[reduzido.index].map(grp.max()).round(1))
+    _adicionar_energia_ficticia(reduzido, c_data, c_hora)
     return reduzido
 
 def coletar_estacao_meteorologica():
@@ -1116,11 +1180,11 @@ def _preparar_estacao(e):
     def num(c):
         return pd.to_numeric(e[c].astype(str).str.replace(",", ".", regex=False), errors="coerce")
 
-    g = pd.DataFrame({"data": pd.to_datetime(e[c_data].astype(str), dayfirst=True,
-                                              errors="coerce").dt.normalize()})
+    g = pd.DataFrame({"data": _parse_datas(e[c_data]).dt.normalize()})
     g["h"] = e[c_hora].astype(str).str.extract(r"(\d{1,2})")[0] if c_hora else "00"
     if c_temp:
         t = num(c_temp);  g["tmed"] = t.where((t > -20) & (t < 60))
+        g["tmin"] = g["tmed"];  g["tmax"] = g["tmed"]      # agregados depois com min/max
     if c_umid:
         u = num(c_umid);  g["umid"] = u.where((u >= 0) & (u <= 105)).clip(upper=100)
     if c_vento:
@@ -1162,6 +1226,9 @@ def _estacao_resumos(df):
             for k in ("tmed", "umid", "vento"):
                 if k in g:
                     res[k] = grp[k].mean()
+            if "tmin" in g:
+                res["tmin"] = grp["tmin"].min()
+                res["tmax"] = grp["tmax"].max()
             if "chuva" in g:
                 res["chuva"] = grp["chuva"].sum(min_count=1)
             if "rad" in g:
@@ -1174,9 +1241,16 @@ def _estacao_resumos(df):
                 gh = gh.assign(hn=pd.to_numeric(gh["h"], errors="coerce")).dropna(subset=["hn"])
                 gh = gh[(gh["hn"] >= 0) & (gh["hn"] <= 23)]
                 gp = gh.groupby(gh["hn"].astype(int))
-                for k in ("tmed", "umid", "vento", "rad", "chuva"):
+                for k in ("tmed", "tmin", "tmax", "umid", "vento", "rad", "chuva"):
                     if k in gh:
-                        s = gp[k].sum(min_count=1) if k == "chuva" else gp[k].mean()
+                        if k == "chuva":
+                            s = gp[k].sum(min_count=1)
+                        elif k == "tmin":
+                            s = gp[k].min()
+                        elif k == "tmax":
+                            s = gp[k].max()
+                        else:
+                            s = gp[k].mean()
                         horario[k] = {f"{int(h):02d}:00": float(v) for h, v in s.items() if pd.notna(v)}
     except Exception as ex:
         log.error(f"Erro ao resumir a Estação Meteorológica: {ex}")
@@ -1198,7 +1272,8 @@ SEC_OM    = "Open-Meteo — hoje e próximos dias"
 SEC_HOJE  = "Hoje, hora a hora — Open-Meteo × Estação Meteorológica"
 SEC_COMP  = "Últimos 30 dias — INMET × Open-Meteo × Estação Meteorológica"
 SEC_INMET = "INMET — histórico das estações"
-ORDEM_SECOES = [SEC_OM, SEC_HOJE, SEC_COMP, SEC_INMET]
+SEC_EST   = "Estação Meteorológica — temperatura média, mínima e máxima"
+ORDEM_SECOES = [SEC_OM, SEC_HOJE, SEC_EST, SEC_COMP, SEC_INMET]
 
 INMET_COMPARACAO = "Cachoeira do Sul"     # estação do INMET usada na comparação de 30 dias
 
@@ -1405,6 +1480,28 @@ def _montar_graficos(df):
     graficos.append(_g("inmet_mensal", SEC_INMET, "Temperatura média mensal — INMET",
                        [f"{k:02d}/{str(ano)[2:]}" for k in range(1, 13)], series_m,
                        "°", "°C", False, 0, "Temperatura (°C)", tx="Mês"))
+
+    # ── 5. Estação: temperatura média, mínima e máxima (só a estação) ──
+    # Fica no FIM da lista de propósito: não desloca os gráficos já criados no Sheets.
+    def serie30(chave):
+        if est_dia is None or est_dia.empty or chave not in est_dia.columns:
+            return [None] * 30
+        return [None if pd.isna(v) else float(v) for v in est_dia[chave].reindex(dias30)]
+
+    graficos.append(_g(
+        "est_temp_hoje", SEC_EST, "Temperatura hoje (hora a hora): média, mínima e máxima — Estação", _HORAS,
+        [("Média (°C)",  "#2E7D32", v24(est_hora.get("tmed", {}))),
+         ("Mínima (°C)", "#1E88E5", v24(est_hora.get("tmin", {}))),
+         ("Máxima (°C)", "#E53935", v24(est_hora.get("tmax", {})))],
+        "°", "°C", False, 0, "Temperatura (°C)"))
+    graficos.append(_g(
+        "est_temp_30d", SEC_EST, "Temperatura diária: média, mínima e máxima — Estação (30 dias)", rot30,
+        [("Média (°C)",  "#2E7D32", serie30("tmed")),
+         ("Mínima (°C)", "#1E88E5", serie30("tmin")),
+         ("Máxima (°C)", "#E53935", serie30("tmax"))],
+        "°", "°C", False, 0, "Temperatura (°C)", tx="Dia"))
+    notas[SEC_EST].append("Calculado sobre as leituras minuto a minuto da Estação "
+                          "(dias com leituras em 18 h ou mais)")
 
     return {"graficos": graficos, "notas": notas}
 
@@ -1970,6 +2067,7 @@ def _html_graficos(df):
     dados = obter_graficos(df)
     html = ('<p><a class="btn-pdf" href="/graficos.pdf">📄 Baixar PDF dos gráficos</a></p>')
     vazios = {
+        SEC_EST:   '⚠️ Estação Meteorológica sem leituras de temperatura neste momento.',
         SEC_OM:    '⚠️ Open-Meteo sem dados neste momento (veja o motivo na aba do Open-Meteo).',
         SEC_COMP:  '⏳ Dados de comparação ainda carregando (histórico é buscado em segundo plano). '
                    'Atualize a página em instantes.',
