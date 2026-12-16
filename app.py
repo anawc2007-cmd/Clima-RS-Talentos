@@ -461,19 +461,65 @@ def _parse_datas(serie):
     out[~iso] = pd.to_datetime(txt[~iso], dayfirst=True, errors="coerce")
     return out
 
+# Nomes que a planilha da estação pode usar para as medições REAIS de energia
+# (todas as palavras de uma tupla precisam aparecer no nome da coluna, sem acento).
+ENERGIA_REAL = {
+    "Bateria Carga (%)":                  [("bater", "carga"), ("bater", "%"), ("bater", "nivel")],
+    "Bateria Tensão (V)":                 [("bater", "tens"), ("bater", "volt")],
+    "Bateria Energia Armazenada (Wh)":    [("bater", "energia"), ("bater", "wh")],
+    "Painel Energia Gerada na Hora (Wh)": [("painel", "hora"), ("painel", "gerad"), ("solar", "gerad")],
+    "Painel Energia Gerada no Dia (Wh)":  [("painel", "dia"), ("painel", "acumul")],
+}
+
+def _achar_coluna_energia(reduzido, nome):
+    for c in reduzido.columns:
+        n = _normalizar_texto(c)
+        if "status" in n:
+            continue
+        if "na Hora" in nome and " dia" in " " + n:      # coluna do dia não vale para a da hora
+            continue
+        for tokens in ENERGIA_REAL[nome]:
+            if all(t in n for t in tokens):
+                return c
+    return None
+
 def _adicionar_energia_ficticia(reduzido, c_data, c_hora):
-    """Acrescenta as colunas de energia (fictícias) à tabela horária da estação."""
+    """
+    Acrescenta as colunas de energia à tabela horária da estação. A cada
+    ciclo (de hora em hora), se a planilha da estação já tiver a medição real
+    de uma coluna, o valor real é usado; onde não houver (coluna ausente ou
+    célula vazia), entra o valor simulado. A coluna de origem diz qual foi.
+    """
     datas = _parse_datas(reduzido[c_data])
     horas = pd.to_numeric(reduzido[c_hora].astype(str).str.extract(r"(\d{1,2})")[0], errors="coerce")
-    linhas = []
+    sim = []
     for d, h in zip(datas, horas):
         if pd.isna(d) or pd.isna(h):
-            linhas.append((None,) * len(COLUNAS_ENERGIA))
+            sim.append((None,) * len(COLUNAS_ENERGIA))
         else:
-            linhas.append(_energia_ficticia(d.date(), int(h)))
+            sim.append(_energia_ficticia(d.date(), int(h)))
+
+    achadas = {nome: _achar_coluna_energia(reduzido, nome) for nome in COLUNAS_ENERGIA}  # antes de criar as nossas
+    usou_real = pd.Series(False, index=reduzido.index)
+    usou_sim  = pd.Series(False, index=reduzido.index)
     for k, nome in enumerate(COLUNAS_ENERGIA):
-        reduzido[nome] = [l[k] for l in linhas]
-    reduzido["Energia — origem dos dados"] = "Fictício (simulação)"
+        simulado = pd.Series([l[k] for l in sim], index=reduzido.index, dtype="float64")
+        c_real = achadas[nome]
+        if c_real is not None:
+            real = pd.to_numeric(reduzido[c_real].astype(str).str.replace(",", ".", regex=False),
+                                 errors="coerce")
+            log.info(f"Estação: energia '{nome}' lida da coluna real '{c_real}'.")
+        else:
+            real = pd.Series(float("nan"), index=reduzido.index)
+        tem_real = real.notna()
+        reduzido[nome] = real.where(tem_real, simulado)
+        usou_real |= tem_real
+        usou_sim  |= (~tem_real) & simulado.notna()
+
+    origem = pd.Series("Fictício (simulação)", index=reduzido.index)
+    origem[usou_real & ~usou_sim] = "Real (planilha da estação)"
+    origem[usou_real & usou_sim]  = "Misto (real + simulação)"
+    reduzido["Energia — origem dos dados"] = origem
 
 def _reduzir_para_horario(df):
     """
@@ -1273,7 +1319,8 @@ SEC_HOJE  = "Hoje, hora a hora — Open-Meteo × Estação Meteorológica"
 SEC_COMP  = "Últimos 30 dias — INMET × Open-Meteo × Estação Meteorológica"
 SEC_INMET = "INMET — histórico das estações"
 SEC_EST   = "Estação Meteorológica — temperatura média, mínima e máxima"
-ORDEM_SECOES = [SEC_OM, SEC_HOJE, SEC_EST, SEC_COMP, SEC_INMET]
+SEC_ENE   = "Estação Meteorológica — energia (bateria e painel solar)"
+ORDEM_SECOES = [SEC_OM, SEC_HOJE, SEC_EST, SEC_ENE, SEC_COMP, SEC_INMET]
 
 INMET_COMPARACAO = "Cachoeira do Sul"     # estação do INMET usada na comparação de 30 dias
 
@@ -1502,6 +1549,64 @@ def _montar_graficos(df):
         "°", "°C", False, 0, "Temperatura (°C)", tx="Dia"))
     notas[SEC_EST].append("Calculado sobre as leituras minuto a minuto da Estação "
                           "(dias com leituras em 18 h ou mais)")
+
+    # ── 6. Estação: energia (bateria e painel solar), a partir da tabela horária ──
+    ene = pd.DataFrame()
+    if not df.empty and "Estacao" in df.columns:
+        e = df[df["Estacao"] == "Estação Meteorológica"]
+        if not e.empty and "Data" in e.columns and "Hora" in e.columns:
+            ene = pd.DataFrame({
+                "data": _parse_datas(e["Data"]).dt.normalize(),
+                "h": pd.to_numeric(e["Hora"].astype(str).str.extract(r"(\d{1,2})")[0], errors="coerce"),
+            })
+            for nome in COLUNAS_ENERGIA:
+                if nome in e.columns:
+                    ene[nome] = pd.to_numeric(e[nome].astype(str).str.replace(",", ".", regex=False),
+                                              errors="coerce")
+                else:
+                    ene[nome] = float("nan")
+            ene = ene.dropna(subset=["data", "h"])
+    hoje_ts = pd.Timestamp(date.today())
+
+    def energia_hoje(nome):
+        if ene.empty:
+            return {}
+        x = ene[ene["data"] == hoje_ts].dropna(subset=[nome])
+        return {f"{int(h):02d}:00": float(v) for h, v in zip(x["h"], x[nome]) if 0 <= h <= 23}
+
+    def energia_30d(nome, funcao):
+        if ene.empty:
+            return [None] * 30
+        r = getattr(ene.dropna(subset=[nome]).groupby("data")[nome], funcao)()
+        return [None if pd.isna(v) else float(v) for v in r.reindex(dias30)]
+
+    C_BAT, C_VOLT, C_HORA, C_ACUM = "#2E7D32", "#6A1B9A", "#F9A825", "#EF6C00"
+    graficos.append(_g("ene_bat_hoje", SEC_ENE, "Bateria hoje (hora a hora): carga (%) — Estação", _HORAS,
+                       [("Carga (%)", C_BAT, v24(energia_hoje("Bateria Carga (%)")))],
+                       "%", "%", True, 0, "Carga (%)"))
+    graficos.append(_g("ene_volt_hoje", SEC_ENE, "Bateria hoje (hora a hora): tensão (V) — Estação", _HORAS,
+                       [("Tensão (V)", C_VOLT, v24(energia_hoje("Bateria Tensão (V)")))],
+                       "", " V", False, 1, "Tensão (V)"))
+    graficos.append(_g("ene_painel_hora", SEC_ENE, "Painel solar hoje: energia gerada por hora (Wh) — Estação", _HORAS,
+                       [("Gerada na hora (Wh)", C_HORA, v24(energia_hoje("Painel Energia Gerada na Hora (Wh)")))],
+                       "", " Wh", True, 0, "Energia (Wh)"))
+    graficos.append(_g("ene_painel_acum", SEC_ENE, "Painel solar hoje: energia acumulada no dia (Wh) — Estação", _HORAS,
+                       [("Acumulada no dia (Wh)", C_ACUM, v24(energia_hoje("Painel Energia Gerada no Dia (Wh)")))],
+                       "", " Wh", True, 0, "Energia (Wh)"))
+    graficos.append(_g("ene_bat_30d", SEC_ENE, "Bateria: carga diária mínima, média e máxima (%) — Estação (30 dias)", rot30,
+                       [("Média (%)",  C_BAT,     energia_30d("Bateria Carga (%)", "mean")),
+                        ("Mínima (%)", "#1E88E5", energia_30d("Bateria Carga (%)", "min")),
+                        ("Máxima (%)", "#E53935", energia_30d("Bateria Carga (%)", "max"))],
+                       "%", "%", True, 0, "Carga (%)", tx="Dia"))
+    graficos.append(_g("ene_painel_30d", SEC_ENE, "Painel solar: energia gerada por dia (Wh) — Estação (30 dias)", rot30,
+                       [("Gerada no dia (Wh)", C_HORA, energia_30d("Painel Energia Gerada no Dia (Wh)", "max"))],
+                       "", " Wh", True, 0, "Energia (Wh)", tx="Dia"))
+    if not ene.empty and "Energia — origem dos dados" in df.columns:
+        origem = df.loc[df["Estacao"] == "Estação Meteorológica", "Energia — origem dos dados"].astype(str)
+        if origem.str.contains("Fictício|Misto", regex=True).any():
+            notas[SEC_ENE].append("<strong>Atenção</strong>: parte dos dados de energia ainda é "
+                                  "<strong>fictícia (simulação)</strong>; os valores reais entram sozinhos "
+                                  "quando a planilha da estação tiver as colunas de bateria e painel")
 
     return {"graficos": graficos, "notas": notas}
 
@@ -2067,6 +2172,7 @@ def _html_graficos(df):
     dados = obter_graficos(df)
     html = ('<p><a class="btn-pdf" href="/graficos.pdf">📄 Baixar PDF dos gráficos</a></p>')
     vazios = {
+        SEC_ENE:   '⚠️ Estação Meteorológica sem dados de energia neste momento.',
         SEC_EST:   '⚠️ Estação Meteorológica sem leituras de temperatura neste momento.',
         SEC_OM:    '⚠️ Open-Meteo sem dados neste momento (veja o motivo na aba do Open-Meteo).',
         SEC_COMP:  '⏳ Dados de comparação ainda carregando (histórico é buscado em segundo plano). '
