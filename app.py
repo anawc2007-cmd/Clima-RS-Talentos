@@ -1568,10 +1568,19 @@ def _montar_graficos(df):
             ene = ene.dropna(subset=["data", "h"])
     hoje_ts = pd.Timestamp(date.today())
 
+    # Dia mostrado: hoje; se a estação não tem leitura de hoje, o dia mais
+    # recente que tenha dados de energia.
+    dia_ref = hoje_ts
+    if not ene.empty:
+        com_dado = ene.dropna(subset=COLUNAS_ENERGIA, how="all")
+        com_dado = com_dado[com_dado["data"] <= hoje_ts]
+        if not com_dado.empty:
+            dia_ref = com_dado["data"].max()
+
     def energia_hoje(nome):
         if ene.empty:
             return {}
-        x = ene[ene["data"] == hoje_ts].dropna(subset=[nome])
+        x = ene[ene["data"] == dia_ref].dropna(subset=[nome])
         return {f"{int(h):02d}:00": float(v) for h, v in zip(x["h"], x[nome]) if 0 <= h <= 23}
 
     def energia_30d(nome, funcao):
@@ -1584,13 +1593,17 @@ def _montar_graficos(df):
     # As unidades são diferentes (%, V, Wh) e dividem o mesmo eixo; o nome de
     # cada série na legenda traz a unidade.
     graficos.append(_g(
-        "ene_hoje", SEC_ENE, "Energia hoje (hora a hora): bateria e painel solar — Estação", _HORAS,
+        "ene_hoje", SEC_ENE, "Energia no dia mais recente (hora a hora): bateria e painel solar — Estação", _HORAS,
         [("Bateria Carga (%)",                  "#2E7D32", v24(energia_hoje("Bateria Carga (%)"))),
          ("Bateria Tensão (V)",                 "#6A1B9A", v24(energia_hoje("Bateria Tensão (V)"))),
          ("Bateria Energia Armazenada (Wh)",    "#1565C0", v24(energia_hoje("Bateria Energia Armazenada (Wh)"))),
          ("Painel Gerada na Hora (Wh)",         "#F9A825", v24(energia_hoje("Painel Energia Gerada na Hora (Wh)"))),
          ("Painel Gerada no Dia (Wh)",          "#E53935", v24(energia_hoje("Painel Energia Gerada no Dia (Wh)")))],
-        "", "", True, 0, "Valor (unidade na legenda)"))
+        "", "", True, 0, "Valor (unidade na legenda)",
+        sufixo=f" — {dia_ref.strftime('%d/%m')}"))
+    if not ene.empty and dia_ref != hoje_ts:
+        notas[SEC_ENE].append(f"A estação não tem leituras de hoje; mostrando o dia mais recente "
+                              f"com dados ({dia_ref.strftime('%d/%m/%Y')})")
     if not ene.empty and "Energia — origem dos dados" in df.columns:
         origem = df.loc[df["Estacao"] == "Estação Meteorológica", "Energia — origem dos dados"].astype(str)
         if origem.str.contains("Fictício|Misto", regex=True).any():
