@@ -1580,27 +1580,17 @@ def _montar_graficos(df):
         r = getattr(ene.dropna(subset=[nome]).groupby("data")[nome], funcao)()
         return [None if pd.isna(v) else float(v) for v in r.reindex(dias30)]
 
-    C_BAT, C_VOLT, C_HORA, C_ACUM = "#2E7D32", "#6A1B9A", "#F9A825", "#EF6C00"
-    graficos.append(_g("ene_bat_hoje", SEC_ENE, "Bateria hoje (hora a hora): carga (%) — Estação", _HORAS,
-                       [("Carga (%)", C_BAT, v24(energia_hoje("Bateria Carga (%)")))],
-                       "%", "%", True, 0, "Carga (%)"))
-    graficos.append(_g("ene_volt_hoje", SEC_ENE, "Bateria hoje (hora a hora): tensão (V) — Estação", _HORAS,
-                       [("Tensão (V)", C_VOLT, v24(energia_hoje("Bateria Tensão (V)")))],
-                       "", " V", False, 1, "Tensão (V)"))
-    graficos.append(_g("ene_painel_hora", SEC_ENE, "Painel solar hoje: energia gerada por hora (Wh) — Estação", _HORAS,
-                       [("Gerada na hora (Wh)", C_HORA, v24(energia_hoje("Painel Energia Gerada na Hora (Wh)")))],
-                       "", " Wh", True, 0, "Energia (Wh)"))
-    graficos.append(_g("ene_painel_acum", SEC_ENE, "Painel solar hoje: energia acumulada no dia (Wh) — Estação", _HORAS,
-                       [("Acumulada no dia (Wh)", C_ACUM, v24(energia_hoje("Painel Energia Gerada no Dia (Wh)")))],
-                       "", " Wh", True, 0, "Energia (Wh)"))
-    graficos.append(_g("ene_bat_30d", SEC_ENE, "Bateria: carga diária mínima, média e máxima (%) — Estação (30 dias)", rot30,
-                       [("Média (%)",  C_BAT,     energia_30d("Bateria Carga (%)", "mean")),
-                        ("Mínima (%)", "#1E88E5", energia_30d("Bateria Carga (%)", "min")),
-                        ("Máxima (%)", "#E53935", energia_30d("Bateria Carga (%)", "max"))],
-                       "%", "%", True, 0, "Carga (%)", tx="Dia"))
-    graficos.append(_g("ene_painel_30d", SEC_ENE, "Painel solar: energia gerada por dia (Wh) — Estação (30 dias)", rot30,
-                       [("Gerada no dia (Wh)", C_HORA, energia_30d("Painel Energia Gerada no Dia (Wh)", "max"))],
-                       "", " Wh", True, 0, "Energia (Wh)", tx="Dia"))
+    # Um único gráfico com todas as variáveis de energia (hoje, hora a hora).
+    # As unidades são diferentes (%, V, Wh) e dividem o mesmo eixo; o nome de
+    # cada série na legenda traz a unidade.
+    graficos.append(_g(
+        "ene_hoje", SEC_ENE, "Energia hoje (hora a hora): bateria e painel solar — Estação", _HORAS,
+        [("Bateria Carga (%)",                  "#2E7D32", v24(energia_hoje("Bateria Carga (%)"))),
+         ("Bateria Tensão (V)",                 "#6A1B9A", v24(energia_hoje("Bateria Tensão (V)"))),
+         ("Bateria Energia Armazenada (Wh)",    "#1565C0", v24(energia_hoje("Bateria Energia Armazenada (Wh)"))),
+         ("Painel Gerada na Hora (Wh)",         "#F9A825", v24(energia_hoje("Painel Energia Gerada na Hora (Wh)"))),
+         ("Painel Gerada no Dia (Wh)",          "#E53935", v24(energia_hoje("Painel Energia Gerada no Dia (Wh)")))],
+        "", "", True, 0, "Valor (unidade na legenda)"))
     if not ene.empty and "Energia — origem dos dados" in df.columns:
         origem = df.loc[df["Estacao"] == "Estação Meteorológica", "Energia — origem dos dados"].astype(str)
         if origem.str.contains("Fictício|Misto", regex=True).any():
