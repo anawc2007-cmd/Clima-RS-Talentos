@@ -1197,7 +1197,7 @@ def _atualizar_om_historico():
 # ESTAÇÃO METEOROLÓGICA — resumos diário e horário (p/ gráficos)
 # ==========================================================
 
-_cache_estacao = {"stamp": None, "res": (None, {})}
+_cache_estacao = {"stamp": None, "res": (None, {}, {}, None)}
 
 def _preparar_estacao(e):
     """
@@ -1258,7 +1258,7 @@ def _estacao_resumos(df):
     stamp = (ultima_atualizacao, len(df), len(_estacao_completa))
     if _cache_estacao["stamp"] == stamp:
         return _cache_estacao["res"]
-    diario, horario = None, {}
+    diario, horario, horario_ref, dia_ref = None, {}, {}, None
     try:
         e = _estacao_completa.dropna(axis=1, how="all")
         prep = _preparar_estacao(e) if not e.empty else None
@@ -1281,27 +1281,38 @@ def _estacao_resumos(df):
                 res["rad"] = grp["rad"].mean() * 0.0864        # W/m² médio -> MJ/m² no dia
             diario = res[horas >= (18 if tem_hora else 1)].dropna(how="all")
 
-            # ── hoje, hora a hora ──
-            gh = g[g["data"] == pd.Timestamp(date.today())]
-            if tem_hora and not gh.empty:
-                gh = gh.assign(hn=pd.to_numeric(gh["h"], errors="coerce")).dropna(subset=["hn"])
-                gh = gh[(gh["hn"] >= 0) & (gh["hn"] <= 23)]
-                gp = gh.groupby(gh["hn"].astype(int))
+            # ── hora a hora: hoje e o dia mais recente com leituras ──
+            def por_hora(gx):
+                saida = {}
+                if not tem_hora or gx.empty:
+                    return saida
+                gx = gx.assign(hn=pd.to_numeric(gx["h"], errors="coerce")).dropna(subset=["hn"])
+                gx = gx[(gx["hn"] >= 0) & (gx["hn"] <= 23)]
+                gp = gx.groupby(gx["hn"].astype(int))
                 for k in ("tmed", "tmin", "tmax", "umid", "vento", "rad", "chuva"):
-                    if k in gh:
+                    if k in gx:
                         if k == "chuva":
-                            s = gp[k].sum(min_count=1)
+                            s_ = gp[k].sum(min_count=1)
                         elif k == "tmin":
-                            s = gp[k].min()
+                            s_ = gp[k].min()
                         elif k == "tmax":
-                            s = gp[k].max()
+                            s_ = gp[k].max()
                         else:
-                            s = gp[k].mean()
-                        horario[k] = {f"{int(h):02d}:00": float(v) for h, v in s.items() if pd.notna(v)}
+                            s_ = gp[k].mean()
+                        saida[k] = {f"{int(h):02d}:00": float(v) for h, v in s_.items() if pd.notna(v)}
+                return saida
+
+            hoje_ts = pd.Timestamp(date.today())
+            horario = por_hora(g[g["data"] == hoje_ts])
+            if tem_hora and "tmed" in g:
+                com = g[g["data"] <= hoje_ts].dropna(subset=["tmed"])
+                if not com.empty:
+                    dia_ref = com["data"].max()
+                    horario_ref = horario if dia_ref == hoje_ts else por_hora(g[g["data"] == dia_ref])
     except Exception as ex:
         log.error(f"Erro ao resumir a Estação Meteorológica: {ex}")
-    _cache_estacao["stamp"], _cache_estacao["res"] = stamp, (diario, horario)
-    return diario, horario
+    _cache_estacao["stamp"], _cache_estacao["res"] = stamp, (diario, horario, horario_ref, dia_ref)
+    return diario, horario, horario_ref, dia_ref
 
 # ==========================================================
 # GRÁFICOS — UMA lista, usada pelo site, pelo PDF e pelo Google Sheets
@@ -1435,7 +1446,7 @@ def _montar_graficos(df):
                            un, tip, zero, casas, ty, sufixo=sufixo))
 
     # ── 2. Hoje, hora a hora: Open-Meteo × Estação ────────────────
-    est_dia, est_hora = _estacao_resumos(df)
+    est_dia, est_hora, est_hora_ref, est_dia_ref = _estacao_resumos(df)
     for col_om, chave, titulo, un, tip, zero, casas, ty in COMPARACAO_HOJE:
         mapa_om = dict(_serie_horaria(df, col_om))
         graficos.append(_g(
@@ -1536,11 +1547,15 @@ def _montar_graficos(df):
         return [None if pd.isna(v) else float(v) for v in est_dia[chave].reindex(dias30)]
 
     graficos.append(_g(
-        "est_temp_hoje", SEC_EST, "Temperatura hoje (hora a hora): média, mínima e máxima — Estação", _HORAS,
-        [("Média (°C)",  "#2E7D32", v24(est_hora.get("tmed", {}))),
-         ("Mínima (°C)", "#1E88E5", v24(est_hora.get("tmin", {}))),
-         ("Máxima (°C)", "#E53935", v24(est_hora.get("tmax", {})))],
-        "°", "°C", False, 0, "Temperatura (°C)"))
+        "est_temp_hoje", SEC_EST, "Temperatura hora a hora no dia mais recente: média, mínima e máxima — Estação", _HORAS,
+        [("Média (°C)",  "#2E7D32", v24(est_hora_ref.get("tmed", {}))),
+         ("Mínima (°C)", "#1E88E5", v24(est_hora_ref.get("tmin", {}))),
+         ("Máxima (°C)", "#E53935", v24(est_hora_ref.get("tmax", {})))],
+        "°", "°C", False, 0, "Temperatura (°C)",
+        sufixo=(f" — {est_dia_ref.strftime('%d/%m')}" if est_dia_ref is not None else "")))
+    if est_dia_ref is not None and est_dia_ref != pd.Timestamp(date.today()):
+        notas[SEC_EST].append(f"Sem leituras de hoje; o gráfico hora a hora mostra o dia mais recente "
+                              f"com dados ({est_dia_ref.strftime('%d/%m/%Y')})")
     graficos.append(_g(
         "est_temp_30d", SEC_EST, "Temperatura diária: média, mínima e máxima — Estação (30 dias)", rot30,
         [("Média (°C)",  "#2E7D32", serie30("tmed")),
