@@ -1697,6 +1697,19 @@ def _segmentos(vals):
         segs.append(atual)
     return segs
 
+def _posicoes_legenda(series):
+    """Posição de cada item da legenda, quebrando em novas linhas quando passa da largura."""
+    W, H, L, R, T, B = _DIM
+    itens, lx, linha = [], L, 0
+    for it in series:
+        if not it[0]:
+            continue
+        if lx > L and lx + 32 + 7 * len(it[0]) > W - R:
+            lx, linha = L, linha + 1
+        itens.append((it, lx, linha))
+        lx += 50 + 7 * len(it[0])
+    return itens, linha + 1
+
 def _svg_linha(g):
     """Gráfico de linhas em SVG puro, a partir de um dict da lista de gráficos."""
     prep = _preparar_grafico(g)
@@ -1714,7 +1727,8 @@ def _svg_linha(g):
     def y(v):
         return T + ph - (v - ymin) / (ymax - ymin) * ph
 
-    s = [f'<svg viewBox="0 0 {W} {H}" width="100%" role="img" font-family="Arial" font-size="11">',
+    leg, n_leg = _posicoes_legenda(series)
+    s = [f'<svg viewBox="0 0 {W} {H + 16 * (n_leg - 1)}" width="100%" role="img" font-family="Arial" font-size="11">',
          f'<text x="{W/2}" y="22" text-anchor="middle" font-size="14" font-weight="bold" fill="#333">'
          f'{_titulo_completo(g)}</text>']
     for k in range(5):
@@ -1744,15 +1758,13 @@ def _svg_linha(g):
                     s.append(_marcador_svg(forma, x(i), y(v), cor,
                                            f'{rotulos[i]}: {v:.{max(casas, 1)}f}{tip}'))
 
-    lx = L
-    for it in series:
-        if it[0]:
-            dash, _f = _estilo_serie(series, it)
-            da = f' stroke-dasharray="{dash}"' if dash else ""
-            s.append(f'<line x1="{lx}" y1="{H-12}" x2="{lx+22}" y2="{H-12}" '
-                     f'stroke="{it[1]}" stroke-width="2.5"{da}/>'
-                     f'<text x="{lx+27}" y="{H-9}" fill="#333">{it[0]}</text>')
-            lx += 50 + 7 * len(it[0])
+    for it, lx, linha in leg:
+        dash, _f = _estilo_serie(series, it)
+        da = f' stroke-dasharray="{dash}"' if dash else ""
+        yl = H - 12 + 16 * linha
+        s.append(f'<line x1="{lx}" y1="{yl}" x2="{lx+22}" y2="{yl}" '
+                 f'stroke="{it[1]}" stroke-width="2.5"{da}/>'
+                 f'<text x="{lx+27}" y="{yl+3}" fill="#333">{it[0]}</text>')
     s.append("</svg>")
     return "".join(s)
 
@@ -1999,10 +2011,12 @@ def _desenho_pdf(g, largura):
         return L + (pw / 2 if n == 1 else i * pw / (n - 1))
 
     def y(v):                                    # eixo Y do PDF é de baixo para cima
-        return H - (T + ph - (v - ymin) / (ymax - ymin) * ph)
+        return Hd - (T + ph - (v - ymin) / (ymax - ymin) * ph)
 
-    d = Drawing(W, H)
-    d.add(String(W / 2, H - 22, _titulo_completo(g), textAnchor="middle", fontSize=15,
+    leg, n_leg = _posicoes_legenda(series)
+    Hd = H + 16 * (n_leg - 1)                     # altura extra para as linhas da legenda
+    d = Drawing(W, Hd)
+    d.add(String(W / 2, Hd - 22, _titulo_completo(g), textAnchor="middle", fontSize=15,
                  fontName="Helvetica-Bold", fillColor=escuro))
     for k in range(5):
         v = ymin + (ymax - ymin) * k / 4
@@ -2044,19 +2058,17 @@ def _desenho_pdf(g, largura):
                 else:
                     d.add(Circle(cx, cy, 3, fillColor=cor, strokeColor=cor))
 
-    lx = L
-    for it in series:
-        if it[0]:
-            dash, _f = _estilo_serie(series, it)
-            ln = Line(lx, 12, lx + 22, 12, strokeColor=colors.HexColor(it[1]), strokeWidth=2.5)
-            if dash:
-                ln.strokeDashArray = [float(n_) for n_ in dash.split()]
-            d.add(ln)
-            d.add(String(lx + 27, 8, it[0], fontSize=12, fontName="Helvetica", fillColor=escuro))
-            lx += 50 + 7 * len(it[0])
+    for it, lx, linha in leg:
+        dash, _f = _estilo_serie(series, it)
+        yl = 12 + 16 * (n_leg - 1 - linha)
+        ln = Line(lx, yl, lx + 22, yl, strokeColor=colors.HexColor(it[1]), strokeWidth=2.5)
+        if dash:
+            ln.strokeDashArray = [float(n_) for n_ in dash.split()]
+        d.add(ln)
+        d.add(String(lx + 27, yl - 4, it[0], fontSize=12, fontName="Helvetica", fillColor=escuro))
 
     esc = largura / W
-    d.width, d.height = W * esc, H * esc
+    d.width, d.height = W * esc, Hd * esc
     d.scale(esc, esc)
     return d
 
